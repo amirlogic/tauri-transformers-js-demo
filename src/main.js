@@ -11,21 +11,34 @@ const recordingTime = document.getElementById("recording-time");
 const languageSelect = document.getElementById("language-select");
 const transcribeButton = document.getElementById("transcribe-button");
 const buttonLabel = document.getElementById("button-label");
-const buttonIcon = document.getElementById("button-icon");
 const buttonSpinner = document.getElementById("button-spinner");
+const attachAudioButton = document.getElementById("attach-audio-button");
+const apiUrlInput = document.getElementById("api-url");
+const apiPortInput = document.getElementById("api-port");
+const modelNameInput = document.getElementById("model-name");
+const ttsVoiceSelect = document.getElementById("tts-voice");
+const chatMessages = document.getElementById("chat-messages");
+const emptyChat = document.getElementById("empty-chat");
+const chatInput = document.getElementById("chat-input");
+const sendButton = document.getElementById("send-button");
+const sendButtonLabel = document.getElementById("send-button-label");
+const sendButtonIcon = document.getElementById("send-button-icon");
+const sendButtonSpinner = document.getElementById("send-button-spinner");
 const statusArea = document.getElementById("status-area");
 const statusMessage = document.getElementById("status-message");
 const progressTrack = document.getElementById("progress-track");
 const progressBar = document.getElementById("progress-bar");
 const progressLabel = document.getElementById("progress-label");
-const transcript = document.getElementById("transcript");
-const copyButton = document.getElementById("copy-button");
-const exportButton = document.getElementById("export-button");
 
 let selectedFile;
 let audioUrl;
 let transcriberPromise;
 let isBusy = false;
+let conversation = [];
+let ttsWorker;
+let ttsRequestId = 0;
+const pendingTtsRequests = new Map();
+const speechUrls = new Set();
 let isRecording = false;
 let recordingStream;
 let mediaRecorder;
@@ -68,15 +81,21 @@ function setProgress(progress, label) {
   progressLabel.textContent = label;
 }
 
-function setBusy(busy, label = "Transcribe audio") {
+function setBusy(busy, label = "Transcribe & send") {
   isBusy = busy;
   audioInput.disabled = busy;
+  attachAudioButton.disabled = busy;
   languageSelect.disabled = busy;
+  ttsVoiceSelect.disabled = busy;
   recordButton.disabled = busy || isRecording;
   transcribeButton.disabled = busy || !selectedFile || isRecording;
+  chatInput.disabled = busy;
+  sendButton.disabled = busy || chatInput.value.trim().length === 0;
   buttonLabel.textContent = label;
-  buttonIcon.hidden = busy;
   buttonSpinner.hidden = !busy;
+  sendButtonLabel.textContent = busy ? "Thinking…" : "Send";
+  sendButtonIcon.hidden = busy;
+  sendButtonSpinner.hidden = !busy;
 }
 
 function setAudioFile(file) {
@@ -86,13 +105,206 @@ function setAudioFile(file) {
   audioPreview.src = audioUrl;
   fileName.textContent = file.name;
   selectedAudio.hidden = false;
-  transcript.value = "";
-  copyButton.disabled = true;
-  exportButton.disabled = true;
   progressTrack.hidden = true;
   progressLabel.textContent = "";
   setStatus("");
   transcribeButton.disabled = isBusy || isRecording;
+}
+
+function appendMessage(role, content, { pending = false } = {}) {
+  emptyChat.hidden = true;
+  const message = document.createElement("div");
+  message.className = "chat-message";
+  message.dataset.role = role;
+  message.textContent = content;
+  if (pending) message.classList.add("is-pending");
+  chatMessages.append(message);
+  chatMessages.scrollTop = chatMessages.scrollHeight;
+  return message;
+}
+
+function getTtsWorker() {
+  if (ttsWorker) return ttsWorker;
+
+  ttsWorker = new Worker(new URL("./tts-worker.js", import.meta.url), { type: "module" });
+  ttsWorker.addEventListener("message", ({ data }) => {
+    const request = pendingTtsRequests.get(data.id);
+    if (!request) return;
+
+    if (data.type === "progress") {
+      if (data.status === "progress" && Number.isFinite(data.progress)) {
+        const percent = Math.round(data.progress);
+        setStatus(`Loading Kokoro model${data.file ? ` · ${data.file}` : ""}`);
+        setProgress(percent, `${percent}%`);
+      } else if (data.status === "initiate") {
+        setStatus(`Preparing Kokoro model${data.file ? ` · ${data.file}` : ""}`);
+        progressTrack.hidden = true;
+      }
+      return;
+    }
+
+    if (data.type === "stage") {
+      progressTrack.hidden = true;
+      progressLabel.textContent = "";
+      const modelLoadTime = Number.isFinite(data.modelLoadMs)
+        ? ` · model setup ${(data.modelLoadMs / 1000).toFixed(1)}s`
+        : "";
+      setStatus(`Generating speech with Kokoro…${modelLoadTime}`);
+      return;
+    }
+
+    pendingTtsRequests.delete(data.id);
+    if (data.type === "complete") {
+      request.resolve(data);
+    } else if (data.type === "error") {
+      request.reject(new Error(data.message));
+    }
+  });
+
+  ttsWorker.addEventListener("error", (event) => {
+    console.error("Kokoro worker failed:", event.error || event.message);
+    const error = new Error(event.message || "The Kokoro worker failed.");
+    for (const request of pendingTtsRequests.values()) request.reject(error);
+    pendingTtsRequests.clear();
+    ttsWorker.terminate();
+    ttsWorker = undefined;
+  });
+
+  return ttsWorker;
+}
+
+function generateSpeech(text, voice) {
+  const worker = getTtsWorker();
+  const id = ++ttsRequestId;
+  return new Promise((resolve, reject) => {
+    pendingTtsRequests.set(id, { resolve, reject });
+    worker.postMessage({ type: "generate", id, text, voice });
+  });
+}
+
+async function addSpeechPlayer(messageElement, text) {
+  try {
+    setStatus("Loading bundled Kokoro text-to-speech model.");
+    progressTrack.hidden = true;
+    progressLabel.textContent = "";
+    const result = await generateSpeech(text, ttsVoiceSelect.value);
+    const audioUrl = URL.createObjectURL(result.audio);
+    speechUrls.add(audioUrl);
+
+    const player = document.createElement("audio");
+    player.className = "speech-player";
+    player.controls = true;
+    player.preload = "metadata";
+    player.src = audioUrl;
+    messageElement.append(player);
+
+    try {
+      await player.play();
+      setStatus(`Reply is playing · Kokoro synthesis ${(result.generationMs / 1000).toFixed(1)}s.`, "success");
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "NotAllowedError") {
+        setStatus(`Speech is ready · Kokoro synthesis ${(result.generationMs / 1000).toFixed(1)}s. Press play to hear the reply.`, "success");
+      } else {
+        throw error;
+      }
+    }
+  } catch (error) {
+    console.error("Kokoro speech generation failed:", error);
+    setStatus(`Reply received, but speech generation failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+  } finally {
+    progressTrack.hidden = true;
+    progressLabel.textContent = "";
+  }
+}
+
+function getChatCompletionsUrl() {
+  let baseUrl;
+  try {
+    baseUrl = new URL(apiUrlInput.value.trim());
+  } catch {
+    throw new Error("Enter a valid API address.");
+  }
+
+  if (!["http:", "https:"].includes(baseUrl.protocol)) {
+    throw new Error("The API address must use HTTP or HTTPS.");
+  }
+
+  const port = Number(apiPortInput.value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("Enter a port number between 1 and 65535.");
+  }
+  baseUrl.port = String(port);
+
+  return `${baseUrl.href.replace(/\/+$/, "")}/v1/chat/completions`;
+}
+
+async function requestAssistantResponse(userText) {
+  const model = modelNameInput.value.trim();
+  if (!model) throw new Error("Enter a model name.");
+
+  conversation.push({ role: "user", content: userText });
+  appendMessage("user", userText);
+  const pendingMessage = appendMessage("assistant", "The model is thinking…", { pending: true });
+
+  try {
+    const response = await fetch(getChatCompletionsUrl(), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: "You are a helpful assistant." },
+          ...conversation,
+        ],
+        max_tokens: 512,
+        stream: false,
+      }),
+    });
+
+    const responseText = await response.text();
+    let data;
+    try {
+      data = JSON.parse(responseText);
+    } catch {
+      throw new Error(response.ok ? "The API returned an invalid response." : `API request failed (${response.status}).`);
+    }
+
+    if (!response.ok) {
+      const detail = data?.error?.message || data?.message || `HTTP ${response.status}`;
+      throw new Error(`API request failed: ${detail}`);
+    }
+
+    const assistantText = data?.choices?.[0]?.message?.content;
+    if (typeof assistantText !== "string" || assistantText.trim().length === 0) {
+      throw new Error("The API response did not contain an assistant message.");
+    }
+
+    pendingMessage.textContent = assistantText.trim();
+    pendingMessage.classList.remove("is-pending");
+    conversation.push({ role: "assistant", content: assistantText.trim() });
+    await addSpeechPlayer(pendingMessage, assistantText.trim());
+  } catch (error) {
+    pendingMessage.remove();
+    conversation.pop();
+    throw error;
+  }
+}
+
+async function sendChatMessage(text) {
+  const message = text.trim();
+  if (!message || isBusy) return;
+
+  chatInput.value = "";
+  setBusy(true);
+  setStatus(`Sending message to ${modelNameInput.value.trim() || "the model"}…`);
+  try {
+    await requestAssistantResponse(message);
+  } catch (error) {
+    console.error("Chat request failed:", error);
+    setStatus(`Could not get a response: ${error instanceof Error ? error.message : String(error)}`, "error");
+  } finally {
+    setBusy(false);
+  }
 }
 
 function formatRecordingTime(milliseconds) {
@@ -123,8 +335,10 @@ async function startRecording() {
   isRecording = true;
   recordButton.disabled = true;
   audioInput.disabled = true;
+  attachAudioButton.disabled = true;
   transcribeButton.disabled = true;
   recordButtonLabel.textContent = "Requesting microphone…";
+  recordButton.setAttribute("aria-label", "Requesting microphone");
   setStatus("Waiting for microphone permission.");
 
   try {
@@ -157,8 +371,11 @@ async function startRecording() {
       isRecording = false;
       recordButton.disabled = isBusy;
       audioInput.disabled = isBusy;
+      attachAudioButton.disabled = isBusy;
       recordButton.classList.remove("is-recording");
       recordButton.setAttribute("aria-pressed", "false");
+      recordButton.setAttribute("aria-label", "Record audio");
+      recordButton.title = "Record audio";
       recordButtonLabel.textContent = "Record audio";
       recordingTimer.hidden = true;
 
@@ -174,7 +391,7 @@ async function startRecording() {
       }
 
       setAudioFile(recordedFile);
-      setStatus("Recording ready. Click Transcribe audio when you’re ready.", "success");
+      void transcribeAndSendAudio();
     });
 
     mediaRecorder.start();
@@ -184,6 +401,8 @@ async function startRecording() {
     recordButton.disabled = false;
     recordButton.classList.add("is-recording");
     recordButton.setAttribute("aria-pressed", "true");
+    recordButton.setAttribute("aria-label", "Stop recording");
+    recordButton.title = "Stop recording";
     recordButtonLabel.textContent = "Stop recording";
     recordingInterval = setInterval(updateRecordingTime, 1000);
     setStatus("Recording from microphone…");
@@ -193,9 +412,12 @@ async function startRecording() {
     mediaRecorder = undefined;
     recordButton.disabled = isBusy;
     audioInput.disabled = isBusy;
+    attachAudioButton.disabled = isBusy;
     transcribeButton.disabled = isBusy || !selectedFile;
     recordButton.classList.remove("is-recording");
     recordButton.setAttribute("aria-pressed", "false");
+    recordButton.setAttribute("aria-label", "Record audio");
+    recordButton.title = "Record audio";
     recordButtonLabel.textContent = "Record audio";
     recordingTimer.hidden = true;
     console.error("Could not start microphone recording:", error);
@@ -242,28 +464,11 @@ function loadTranscriber() {
   return transcriberPromise;
 }
 
-audioInput.addEventListener("change", () => {
-  const [file] = audioInput.files ?? [];
-  if (!file) return;
+async function transcribeAndSendAudio() {
+  if (!selectedFile || !audioUrl || isBusy) return;
 
-  setAudioFile(file);
-});
-
-recordButton.addEventListener("click", () => {
-  if (mediaRecorder?.state === "recording") {
-    recordButton.disabled = true;
-    recordButtonLabel.textContent = "Finishing recording…";
-    setStatus("Finishing recording…");
-    mediaRecorder.stop();
-    return;
-  }
-
-  startRecording();
-});
-
-transcribeButton.addEventListener("click", async () => {
-  if (!selectedFile || isBusy) return;
-
+  const sourceName = selectedFile.name;
+  const sourceUrl = audioUrl;
   setBusy(true, "Loading model");
   progressTrack.hidden = true;
   progressLabel.textContent = "";
@@ -271,8 +476,8 @@ transcribeButton.addEventListener("click", async () => {
 
   try {
     const transcriber = await loadTranscriber();
-    setStatus(`Transcribing ${selectedFile.name}…`);
-    const result = await transcriber(audioUrl, {
+    setStatus(`Transcribing ${sourceName}…`);
+    const result = await transcriber(sourceUrl, {
       language: languageSelect.value,
       chunk_length_s: 30,
       stride_length_s: 5,
@@ -282,71 +487,65 @@ transcribeButton.addEventListener("click", async () => {
       throw new Error("The model returned no transcript.");
     }
 
-    transcript.value = result.text.trim();
-    copyButton.disabled = transcript.value.length === 0;
-    exportButton.disabled = transcript.value.length === 0;
-    setStatus("Transcription complete.", "success");
+    const recognizedText = result.text.trim();
+    if (!recognizedText) throw new Error("No speech was recognized in this audio.");
+
     progressTrack.hidden = true;
     progressLabel.textContent = "";
+    setStatus("Transcript ready. Sending it to Qwen3…");
+    await requestAssistantResponse(recognizedText);
   } catch (error) {
-    console.error("Speech transcription failed:", error);
-    setStatus(`Transcription failed: ${error instanceof Error ? error.message : String(error)}`, "error");
+    console.error("Audio chat request failed:", error);
+    setStatus(`Could not process audio: ${error instanceof Error ? error.message : String(error)}`, "error");
     progressTrack.hidden = true;
     progressLabel.textContent = "";
   } finally {
     setBusy(false);
   }
+}
+
+audioInput.addEventListener("change", () => {
+  const [file] = audioInput.files ?? [];
+  if (!file) return;
+
+  setAudioFile(file);
+  audioInput.value = "";
 });
 
-exportButton.addEventListener("click", async () => {
-  if (!transcript.value) return;
+attachAudioButton.addEventListener("click", () => audioInput.click());
 
-  const baseName = selectedFile?.name.replace(/\.[^.]+$/, "") || "transcript";
-  const fileName = `${baseName}-transcript.txt`;
+recordButton.addEventListener("click", () => {
+  if (mediaRecorder?.state === "recording") {
+    recordButton.disabled = true;
+    recordButtonLabel.textContent = "Finishing recording…";
+    recordButton.setAttribute("aria-label", "Finishing recording");
+    recordButton.title = "Finishing recording";
+    setStatus("Finishing recording…");
+    mediaRecorder.stop();
+    return;
+  }
 
-  try {
-    if (window.__TAURI__?.dialog?.save && window.__TAURI__?.fs?.writeTextFile) {
-      const filePath = await window.__TAURI__.dialog.save({
-        defaultPath: fileName,
-        filters: [{ name: "Text files", extensions: ["txt"] }],
-      });
+  startRecording();
+});
 
-      if (!filePath) return;
+transcribeButton.addEventListener("click", transcribeAndSendAudio);
 
-      await window.__TAURI__.fs.writeTextFile(filePath, transcript.value);
-      setStatus(`Transcript saved to ${filePath}.`, "success");
-      return;
-    }
+chatInput.addEventListener("input", () => {
+  sendButton.disabled = isBusy || chatInput.value.trim().length === 0;
+});
 
-    const downloadUrl = URL.createObjectURL(
-      new Blob([transcript.value], { type: "text/plain;charset=utf-8" }),
-    );
-    const downloadLink = document.createElement("a");
-    downloadLink.href = downloadUrl;
-    downloadLink.download = fileName;
-    downloadLink.click();
-    setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
-    setStatus("Transcript download started.", "success");
-  } catch (error) {
-    console.error("Could not export transcript:", error);
-    const message = error instanceof Error ? error.message : String(error);
-    setStatus(`Could not export transcript: ${message}`, "error");
+chatInput.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey) {
+    event.preventDefault();
+    sendChatMessage(chatInput.value);
   }
 });
 
-copyButton.addEventListener("click", async () => {
-  if (!transcript.value) return;
-
-  try {
-    await navigator.clipboard.writeText(transcript.value);
-    setStatus("Transcript copied to clipboard.", "success");
-  } catch (error) {
-    console.error("Could not copy transcript:", error);
-    setStatus("Could not access the clipboard. Select and copy the transcript instead.", "error");
-  }
-});
+sendButton.addEventListener("click", () => sendChatMessage(chatInput.value));
 
 window.addEventListener("pagehide", () => {
   if (audioUrl) URL.revokeObjectURL(audioUrl);
+  for (const url of speechUrls) URL.revokeObjectURL(url);
+  ttsWorker?.terminate();
   stopRecordingStream();
 });
